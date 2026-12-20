@@ -112,6 +112,8 @@ add_custom_command(TARGET juego POST_BUILD
 2. **Archivo → Abrir → Carpeta…** y elige `Galaga/`. La primera vez descarga y compila SDL3 (unos minutos).
 3. En el desplegable de inicio elige **`juego.exe`** y pulsa **F5**.
 
+> 🧩 **¿Usas una solución `.sln` / `.vcxproj` en vez de CMake?** Visual Studio compila por defecto en **C++14**, y `std::erase_if` (paso 3) no existirá. Actívalo a mano: **Proyecto → Propiedades** → arriba elige *Configuración: Todas las configuraciones* → **C/C++ → Idioma → Estándar del lenguaje C++ → ISO C++20 Standard (/std:c++20)**. Copia también la carpeta `assets/` junto al `.exe` (o añade un evento posterior a la compilación que la copie).
+
 ---
 
 ## 4. Paso a paso
@@ -163,11 +165,77 @@ constexpr bool VOLTEAR_NAVE     = false;
 constexpr bool VOLTEAR_ENEMIGOS = false;
 ```
 
-Debajo va `main()` con la plantilla estándar (ventana, `SDL_SetRenderLogicalPresentation`, VSync, bucle con `dt`, eventos y `SDL_RenderClear`). Cámbiale el título a `"Galaga SDL3"` y añade esta línea tras calcular `dt`:
+Ahora, **debajo de las constantes**, escribe la función `main()`. Es el esqueleto de cualquier juego y tiene siempre 4 fases que se repiten en cada fotograma: **medir el tiempo → leer eventos → actualizar → dibujar**.
+
+Fíjate en las funciones nuevas:
+
+- `SDL_Init(SDL_INIT_VIDEO)` arranca la parte de vídeo de SDL. Como todas las funciones de SDL3, devuelve `true` si todo fue bien.
+- `SDL_CreateWindowAndRenderer` crea a la vez la **ventana** (el marco de Windows) y el **renderer** (el "pincel" con el que dibujamos dentro). La ventana mide `ANCHO * ESCALA` por `ALTO * ESCALA` píxeles reales.
+- `SDL_SetRenderLogicalPresentation` es el truco retro: le dice a SDL que nosotros dibujamos en 224×256 y que él lo amplíe a la ventana. `INTEGER_SCALE` amplía por números enteros (×2, ×3…) para que todos los píxeles midan lo mismo.
+- `SDL_SetRenderVSync(render, 1)` sincroniza con la pantalla (normalmente 60 fotogramas por segundo) para que no vaya a tirones ni gaste CPU de más.
+- `SDL_GetTicksNS()` devuelve los nanosegundos desde que arrancó SDL. Restando el valor del fotograma anterior sabemos cuánto tiempo ha pasado (`dt`), y con él movemos todo a la misma velocidad en cualquier PC.
+- `SDL_PollEvent` saca de la cola, uno a uno, los eventos pendientes (teclas, cerrar la ventana…). Por eso va en un `while`: puede haber varios por fotograma.
+- `SDL_RenderClear` pinta toda la pantalla del color actual (negro) y `SDL_RenderPresent` muestra de golpe lo que hemos dibujado.
 
 ```cpp
-if (dt > 0.05f) dt = 0.05f;   // evita saltos enormes si la ventana se congela
+int main(int argc, char* argv[])
+{
+    // --- Iniciar SDL (solo vídeo) ---
+    if (!SDL_Init(SDL_INIT_VIDEO)) {
+        SDL_Log("Error al iniciar SDL: %s", SDL_GetError());
+        return 1;
+    }
+
+    // --- Crear la ventana y el renderer ---
+    SDL_Window* ventana = nullptr;
+    SDL_Renderer* render = nullptr;
+    if (!SDL_CreateWindowAndRenderer("Galaga SDL3", ANCHO * ESCALA, ALTO * ESCALA, 0, &ventana, &render)) {
+        SDL_Log("Error al crear la ventana: %s", SDL_GetError());
+        SDL_Quit();
+        return 1;
+    }
+    // Dibujamos en 224x256 y SDL lo amplía a la ventana (píxeles grandes y nítidos)
+    SDL_SetRenderLogicalPresentation(render, ANCHO, ALTO, SDL_LOGICAL_PRESENTATION_INTEGER_SCALE);
+    SDL_SetRenderVSync(render, 1);   // sincronizar con el monitor (~60 fps)
+
+    // (Paso 2: aquí cargaremos los gráficos)
+
+    // --- Bucle de juego ---
+    Uint64 ultimo = SDL_GetTicksNS();
+    bool jugando = true;
+    while (jugando) {
+        // 1. Tiempo transcurrido desde el fotograma anterior, en segundos
+        Uint64 ahora = SDL_GetTicksNS();
+        float dt = (ahora - ultimo) / 1'000'000'000.0f;
+        ultimo = ahora;
+        if (dt > 0.05f) dt = 0.05f;   // evita saltos enormes si la ventana se congela
+
+        // 2. Eventos
+        SDL_Event e;
+        while (SDL_PollEvent(&e)) {
+            if (e.type == SDL_EVENT_QUIT) jugando = false;   // botón X de la ventana
+            if (e.type == SDL_EVENT_KEY_DOWN && e.key.key == SDLK_ESCAPE) jugando = false;
+        }
+
+        // 3. Actualizar (lógica del juego usando dt)
+        // (aquí irá el movimiento, los disparos, las colisiones...)
+
+        // 4. Dibujar
+        SDL_SetRenderDrawColor(render, 0, 0, 0, 255);   // negro
+        SDL_RenderClear(render);                        // borrar la pantalla
+        // (aquí dibujaremos estrellas, enemigos, nave, balas y marcador)
+        SDL_RenderPresent(render);                      // mostrar el fotograma
+    }
+
+    // --- Liberar todo al salir (en orden inverso a como se creó) ---
+    SDL_DestroyRenderer(render);
+    SDL_DestroyWindow(ventana);
+    SDL_Quit();
+    return 0;
+}
 ```
+
+> 💡 `1'000'000'000.0f` es mil millones: las comillas simples son separadores de miles que permite C++ solo para que se lea mejor. Dividir nanosegundos entre mil millones da **segundos**.
 
 ✅ **Qué deberías ver:** una ventana negra más alta que ancha. `Esc` la cierra.
 
@@ -276,18 +344,21 @@ struct Explosion { float x, y, t; };
 struct Estrella  { float x, y, vel; Uint8 brillo; };
 ```
 
-Tras cargar los gráficos, crea las estrellas y los vectores (amplía el bloque de estado):
+> ⚠️ Estas estructuras tienen que estar **antes de `main()`**. Si escribes el `push_back` de las estrellas sin haber declarado `struct Estrella`, el compilador marca el error en el `push_back` (parece un fallo de parámetros, pero lo que falta es la estructura).
+
+Tras cargar los gráficos, crea las estrellas **antes** de `float jugadorX` y amplía el bloque de estado **debajo** de esa línea (que ya tienes del paso 2, **no la repitas** o tendrás un error de *redefinición*):
 
 ```cpp
 // --- Estrellas del fondo ---
 std::vector<Estrella> estrellas;
 for (int i = 0; i < NUM_ESTRELLAS; i++) {
+    // Los 4 valores van en el orden de la estructura: x, y, vel, brillo
     estrellas.push_back({ SDL_randf() * ANCHO, SDL_randf() * ALTO,
                           20.0f + SDL_randf() * 60.0f, (Uint8)(80 + SDL_rand(176)) });
 }
 
 // --- Estado de la partida ---
-float jugadorX = ANCHO / 2.0f;
+float jugadorX = ANCHO / 2.0f;   // <- ya la tienes del paso 2; añade lo de debajo
 int   vidas = VIDAS_INICIALES;
 int   puntos = 0;
 int   ola = 1;
@@ -1218,6 +1289,8 @@ int main(int argc, char* argv[])
 |---|---|
 | Veo **cuadrados de colores** en vez de naves | El PNG no está en `assets/` junto al `.exe`. Mira la ventana **Salida**: el mensaje `No se pudo cargar ...` te dice la ruta exacta que buscó. Revisa los nombres (minúsculas, extensión `.png` real y no `.png.png`, que Windows oculta). Tras añadir o cambiar PNG, usa **Compilar → Recompilar todo** para que CMake los vuelva a copiar. |
 | `SDL_LoadPNG` **no está declarado** | Tu SDL3 es anterior a 3.4. Comprueba `GIT_TAG release-3.4.18` en el `CMakeLists.txt` y borra la caché: **Proyecto → Eliminar caché y volver a configurar**. |
-| `'erase_if' no es miembro de 'std'` | Falta C++20. Revisa `set(CMAKE_CXX_STANDARD 20)` y vuelve a configurar CMake. |
+| `'erase_if' no es miembro de 'std'` | Falta C++20. Con CMake, revisa `set(CMAKE_CXX_STANDARD 20)` y vuelve a configurar. Con `.vcxproj`: **Propiedades → C/C++ → Idioma → Estándar del lenguaje C++ → ISO C++20**. |
+| Error en `estrellas.push_back({ ... })` | La línea del `push_back` es correcta; el fallo está en `struct Estrella`. Debe ser `float x, y, vel; Uint8 brillo;` con **punto y coma** tras `vel`. Si pones `vel, Uint8, brillo` (con comas), `Uint8` se convierte en un campo `float` más y los valores no encajan. También falla si la estructura no está declarada antes de `main()`. |
+| `jugadorX`: **redefinición** | Has pegado dos veces `float jugadorX = ...` (paso 2 y paso 3). Deja solo una. |
 | Las naves salen **borrosas** | Falta `SDL_SetTextureScaleMode(tex, SDL_SCALEMODE_NEAREST)` en `cargarSprite`. |
 | Las naves salen **boca abajo** o la explosión se ve como una tira estirada | Cambia `VOLTEAR_NAVE` / `VOLTEAR_ENEMIGOS`. Para la explosión, elige un PNG en **tira horizontal** (más ancho que alto); si solo tienes fotogramas sueltos, sirve uno solo (se verá estático). |
